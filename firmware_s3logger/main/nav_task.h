@@ -50,7 +50,14 @@ void nav_start_task();
 // 他のタスクから呼ぶ
 void nav_on_radar_bytes(const uint8_t* d, size_t n, int64_t t_us);   // 書き込みタスクから
 void nav_on_gyro(int64_t t_us, float gz_dps);                         // IMU のタスクから
-void nav_note(const char* m);   // 画面 2 行目に一言出す
+void nav_note(const char* m);                                         // 画面 2 行目に一言出す
+// nav.cfg の値（読めなかったときは初期値）
+int nav_cfg_log_mode();      // 2 = 走行中に書く / 1 = PSRAM にためて後で書く / 0 = 記録しない
+int nav_cfg_writer_core();   // 書き込み・画面のタスクのコア
+int nav_cfg_cmd_hold_ms();   // 指令の有効時間（0 = 無効）
+float nav_cfg_odom_floor();  // 動作モデルの前進ばらつきの下限 [m]
+float nav_cfg_r_max();       // MCL に使う点の最大距離 [m]（0 = 制限なし）
+int nav_cfg_particles();     // パーティクルの数
 bool nav_go();          // GO ボタン。始められなければ false
 void nav_stop();        // STOP ボタン
 bool nav_driving();     // S1 を動かしている最中か（TEST と取り合わないため）

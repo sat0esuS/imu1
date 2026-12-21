@@ -28,7 +28,13 @@ struct NavCfg {
   float calib_s = 3, settle_s = 2;
   float spread_abort = 0.8f, stop_dist = 0.30f, max_run_s = 180;
   float sbus_ch6 = 100;         // S-BUS ch6（+100 ジンバル＋車体 / -100 フリー）
+  float cmd_hold_ms = 400;      // 指令の有効時間 [ms]。これを過ぎて次の指令が来なければ S1 は中立。0 = 無効（止めない）
+  float log_mode = 2;           // 記録 2 = 走行中に microSD へ書く / 1 = PSRAM にためて止めた後に書く / 0 = 記録しない
+  float writer_core = 0;        // microSD の書き込みと画面のタスクを置くコア（0 または 1）
   float kv_fallback = 0;        // ドップラーが使えないとき 前進スティック 1% あたり何 m/s とみなすか（0 = 使わない）
+  // 2026-12-21 追加（PC で記録を再生して決めた。pc/replay を参照）。既定値は今までと同じ動き
+  float odom_floor = 0.12f;     // 動作モデル：0.2 秒ごとの前進量に足すばらつきの下限 [m]。小さいほどドップラーの速度を信じる
+  float r_max = 0;              // MCL の観測に使う点の最大距離 [m]。0 = 制限なし（ドップラー速度と障害物の確認は全部の点）
   FollowParams follow;
 };
 static NavCfg C;
@@ -40,7 +46,8 @@ static void apply_kv(const char* k, float v) {
     {"gyro_sign", &C.gyro_sign}, {"z_min", &C.z_min}, {"z_max", &C.z_max}, {"v_max", &C.v_max},
     {"calib_s", &C.calib_s}, {"settle_s", &C.settle_s}, {"spread_abort", &C.spread_abort},
     {"stop_dist", &C.stop_dist}, {"max_run_s", &C.max_run_s}, {"kv_fallback", &C.kv_fallback},
-    {"sbus_ch6", &C.sbus_ch6},
+    {"sbus_ch6", &C.sbus_ch6}, {"cmd_hold_ms", &C.cmd_hold_ms}, {"log_mode", &C.log_mode},
+    {"writer_core", &C.writer_core}, {"odom_floor", &C.odom_floor}, {"r_max", &C.r_max},
     {"vx_pct", &f.vx_pct}, {"kp_pct_per_deg", &f.kp_pct_per_deg}, {"wz_max_pct", &f.wz_max_pct},
     {"lookahead", &f.lookahead}, {"turn_in_place_deg", &f.turn_in_place_deg},
     {"goal_tol", &f.goal_tol}, {"ramp_pct_per_s", &f.ramp_pct_per_s}, {"wz_sign", &f.wz_sign},
@@ -250,11 +257,12 @@ static void set_msg(const char* m) {
 static void nav_task(void*) {
   MclParams mp;
   mp.n = C.particles;
+  mp.odom_floor_fw = C.odom_floor;
   g_mcl.init(&g_lf, mp, g_P, g_T, g_W, (uint32_t)esp_timer_get_time() | 1);
 
   bool mcl_on = false;
   int64_t t_state = 0, t_run0 = 0, last_ctrl = 0;
-  std::vector<ScanPoint> stepbuf;
+  std::vector<ScanPoint> stepbuf, mclbuf;
   int nstep_frames = 0;
   double t_last_step = -1, yaw_last_step = 0, yaw_at_pose = 0;
   float front_min = 99, front_t = 0;
@@ -321,7 +329,14 @@ static void nav_task(void*) {
           float v = ve.ok ? ve.vx : (C.kv_fallback > 0 ? C.kv_fallback * last_cmd_vx : 0.0f);
           int64_t c0 = esp_timer_get_time();
           g_mcl.update_particles(v * dt, dyaw);
-          if (!stepbuf.empty()) g_mcl.calculate_weights(stepbuf);
+          // MCL の観測には r_max より近い点だけを使う（ドップラー速度は遠くの止まった壁も役に立つので全部の点で出す）
+          if (C.r_max > 0) {
+            mclbuf.clear();
+            for (auto& q : stepbuf) if (q.r <= C.r_max) mclbuf.push_back(q);
+            if (!mclbuf.empty()) g_mcl.calculate_weights(mclbuf);
+          } else if (!stepbuf.empty()) {
+            g_mcl.calculate_weights(stepbuf);
+          }
           g_mcl.estimate_robot_pose();
           g_mcl.resample_particles();
           int64_t c1 = esp_timer_get_time();
@@ -420,7 +435,8 @@ static void nav_task(void*) {
       else bad_dir_t = 0;
       if (bad_dir_t > 1.5f) { hold("turn dir? flip wz_sign"); continue; }
 
-      drive_set(vx, 0, wz, 400, DRV_EXT);    // 400 ms 以内に次が来なければ S1 は自動で中立
+      // cmd_hold_ms 以内に次が来なければ S1 は自動で中立（0 なら止めない。STOP や異常停止は別に効く）
+      drive_set(vx, 0, wz, C.cmd_hold_ms > 0 ? (int)C.cmd_hold_ms : 3600000, DRV_EXT);
       last_cmd_vx = vx; last_cmd_wz = wz;
       portENTER_CRITICAL(&g_mux);
       g_st.s = fo.s; g_st.len = g_follow.length(); g_st.alpha_deg = fo.alpha_deg;
@@ -440,3 +456,10 @@ void nav_start_task() {
 }
 
 void nav_note(const char* m) { if (g_ready) set_msg(m); }
+
+int nav_cfg_log_mode()    { return (int)C.log_mode; }
+int nav_cfg_writer_core() { return C.writer_core >= 1 ? 1 : 0; }
+int nav_cfg_cmd_hold_ms() { return (int)C.cmd_hold_ms; }
+float nav_cfg_odom_floor() { return C.odom_floor; }
+float nav_cfg_r_max()      { return C.r_max; }
+int nav_cfg_particles()    { return C.particles; }

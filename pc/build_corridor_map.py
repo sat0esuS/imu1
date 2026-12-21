@@ -49,9 +49,15 @@ Y_WCOR_N = 6.720        # 西へ延びる廊下 北壁（幅 = N - S = 1.850）
 X_EV_W = -6.200         # EVブロック 西端 (東端は X_EVN)
 Y_EV_S = 7.500          # EVブロック 南端
 Y_EV_N = 9.400          # EVブロック 北端
+# EV 前の空間（エレベーターホール）。2026-12-21、平面図（74号館3階、A-25）を走行データに重ねて
+# 見つけた。v1 では「西へ延びる廊下」の北壁 (Y_WCOR_N) が EV の前まで続いていて、EV の扉の前の
+# へこみが壁の中になっていた。奥は実測した EV ブロックの南端 (Y_EV_S) にそろえる。
+# 東西の範囲は実測した EV ブロックの幅と同じにする（図面では W・WC の壁までもう少し広い。要実測）
+X_LOBBY_W = X_EV_W      # EV ホールの西端
+Y_EV_FRONT = Y_EV_S     # EV の扉の面（ホールの奥）
 
 
-def build(res=RES, wall=0.10, pad=1.5):
+def build(res=RES, wall=0.10, pad=1.5, ev_lobby=False):
     """通行可能領域を矩形で組み立て、その縁を厚さ wall の壁にする。
 
     壁を直接描くのではなく「通行できる場所」を先に決め、その輪郭を
@@ -80,6 +86,8 @@ def build(res=RES, wall=0.10, pad=1.5):
     free |= box(X_EVN, X_EPSS, Y_EPSE, Y_R21_E)          # 廊下A (P4→P6)
     free |= box(-X_FAR, X_FAR, Y_R21_E, Y_KYODO)         # 廊下2-1 (東西に長い)
     free |= box(-X_FAR, X_EVN, Y_WCOR_S, Y_WCOR_N)       # 西へ延びる廊下
+    if ev_lobby:                                         # EV ホール（西へ延びる廊下の北側のへこみ）
+        free |= box(X_LOBBY_W, X_EVN, Y_WCOR_N - 0.01, Y_EV_FRONT)
     # EVブロックは廊下の中にある障害物なので、足した領域から引く。
     # ただし現在の矩形の組み方では、この範囲はもともと free になっていないので
     # 実際には何も変わらない（確認済み: 範囲内1786セルのうち free は0）。
@@ -227,6 +235,7 @@ if __name__ == "__main__":
     ap.add_argument("--png", nargs="?", const=os.path.join(HERE, "map_corridor.png"),
                     default=None, help="画像も出す（既定 map_corridor.png）")
     ap.add_argument("--res", type=float, default=RES, help="セルの大きさ [m]")
+    ap.add_argument("--ev-lobby", action="store_true", help="EV ホール（平面図から読んだへこみ）を通行可能にする")
     ap.add_argument("--wall", type=float, default=0.10, help="壁の厚さ [m]")
     ap.add_argument("--scale", type=int, default=3, help="画像で1セルを何ピクセルにするか")
     ap.add_argument("--labels", nargs="?",
@@ -235,7 +244,7 @@ if __name__ == "__main__":
                     help="どの壁がどの定数で幅がいくつかを書いた確認用の図")
     a = ap.parse_args()
 
-    m = build(res=a.res, wall=a.wall)
+    m = build(res=a.res, wall=a.wall, ev_lobby=a.ev_lobby)
     # occ と free の両方を保存する。free は「見えていないだけで通れる場所」を
     # 区別するのに使う（パーティクルを撒ける範囲など）
     np.savez(a.npz, occ=m["occ"], free=m["free"],

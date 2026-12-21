@@ -59,9 +59,10 @@
 #include "sbus_drive.h"
 #include "nav_task.h"
 #include "sysmon.h"
+#include "esp_heap_caps.h"
 #include <ctime>
 
-static constexpr int SCREEN_ROTATION = 2;   // 0 = カメラ前向き（CoreS3 の標準）、2 = カメラ後ろ向き（今の取り付け）
+static constexpr int SCREEN_ROTATION = 0;   // 2 = カメラ前向き（CoreS3 の標準）、0 = カメラ後ろ向き（今の取り付け）
 static const char* TAG = "s3log";
 
 // ===================================================================== 設定
@@ -405,7 +406,7 @@ struct FrameParser {
 };
 
 static void write_meta(const char* prefix, const char* iso, double dur, const FrameParser& fp,
-                       uint32_t nimu) {
+                       uint32_t nimu, uint32_t drop_radar, uint32_t drop_imu, const char* psram_json) {
   char path[96];
   snprintf(path, sizeof(path), "%s_meta.json", prefix);
   FILE* f = fopen(path, "w");
@@ -420,8 +421,12 @@ static void write_meta(const char* prefix, const char* iso, double dur, const Fr
   fprintf(f, "  \"radar_bytes\": %llu,\n", (unsigned long long)fp.dat_bytes);
   fprintf(f, "  \"imu_samples\": %lu,\n", (unsigned long)nimu);
   fprintf(f, "  \"sbus\": \"GPIO%d invert=%d\",\n", SBUS_TX_PIN, (int)SBUS_INVERT);
-  fprintf(f, "  \"drop_radar_chunks\": %lu,\n", (unsigned long)g_dropRadar.load());
-  fprintf(f, "  \"drop_imu_samples\": %lu\n}\n", (unsigned long)g_dropImu.load());
+  fprintf(f, "  \"drop_radar_chunks\": %lu,\n", (unsigned long)drop_radar);   // 記録中だけ（保存中の分は含めない）
+  fprintf(f, "  \"drop_imu_samples\": %lu,\n", (unsigned long)drop_imu);
+  fprintf(f, "  \"log_mode\": %d,\n", nav_cfg_log_mode());
+  fprintf(f, "  \"mcl\": {\"particles\": %d, \"odom_floor\": %.3f, \"r_max\": %.2f},\n",
+          nav_cfg_particles(), nav_cfg_odom_floor(), nav_cfg_r_max());
+  fprintf(f, "  \"psram_buffers\": %s\n}\n", psram_json && psram_json[0] ? psram_json : "null");
   fclose(f);
 }
 
@@ -437,15 +442,73 @@ static void writer_task(void*) {
   int64_t lastSync = 0, lastDisp = 0;
   uint32_t lastB = 0, lastF = 0, lastI = 0;
 
+  // log_mode = 1：走行中は PSRAM の中にファイルを作り（fmemopen）、記録を止めた後でまとめて microSD に書く
+  // 大きさ：小さいファイルは固定、残りを .dat と _imu.csv に「同じ秒数でいっぱいになる」比で配る。
+  //   実測（12/21 5回目）：.dat 約 20.7 kB/s、_imu.csv 約 12.7 kB/s → 62 % : 38 %
+  //   share = 0 は固定サイズ（fixed_kb）。PSRAM の空きから PSRAM_MARGIN_KB は残す。
+  struct MemFile { FILE** f; const char* suffix; size_t fixed_kb; float share; size_t cap; char* buf; bool full; };
+  MemFile mem[] = {{&fdat, ".dat", 0, 0.62f, 0, nullptr, false},
+                   {&fimu, "_imu.csv", 0, 0.38f, 0, nullptr, false},
+                   {&fnav, "_nav.csv", 192, 0, 0, nullptr, false},
+                   {&ffr, "_frames.csv", 128, 0, 0, nullptr, false},
+                   {&fcmd, "_cmd.csv", 64, 0, 0, nullptr, false},
+                   {&fsys, "_sys.csv", 48, 0, 0, nullptr, false}};
+  static constexpr size_t PSRAM_MARGIN_KB = 256;
+  bool deferred = false;
+  char psram_json[400] = "";
+  uint32_t dropR = 0, dropI = 0;
+  // 使用率（いちばん埋まっているファイル）。full_name にいっぱいになったファイル名
+  auto mem_fill = [&](const char** worst, const char** full_name) {
+    double pmax = 0; *worst = ""; *full_name = nullptr;
+    for (auto& m : mem) {
+      if (!*m.f || !m.cap) continue;
+      long u = ftell(*m.f);
+      double p = (double)u / (double)(m.cap - 1);
+      if (p >= 1.0 && !m.full) m.full = true;
+      if (m.full && !*full_name) *full_name = m.suffix;
+      if (p > pmax) { pmax = p; *worst = m.suffix; }
+    }
+    return pmax;
+  };
+
   auto close_all = [&]() {
     double dur = (esp_timer_get_time() - t0) / 1e6;
+    dropR = g_dropRadar.load(); dropI = g_dropImu.load();   // 保存中に溢れた分は数えない
+    psram_json[0] = 0;
+    if (deferred) {
+      // _meta.json に各バッファの大きさと使った量を残す
+      size_t o = snprintf(psram_json, sizeof psram_json, "{");
+      for (auto& m : mem) {
+        long u = *m.f ? ftell(*m.f) : 0;
+        if ((size_t)u >= m.cap - 1) m.full = true;
+        o += snprintf(psram_json + o, sizeof psram_json - o, "%s\"%s\": [%u, %ld, %s]",
+                      o > 1 ? ", " : "", m.suffix, (unsigned)(m.cap / 1024), u / 1024, m.full ? "true" : "false");
+        if (o >= sizeof psram_json) break;
+      }
+      if (o < sizeof psram_json - 2) strcat(psram_json, "}");
+      else psram_json[0] = 0;
+      status(7, "saving to microSD ...");
+      for (auto& m : mem) {
+        if (!*m.f) continue;
+        fflush(*m.f);
+        long n = ftell(*m.f);
+        fclose(*m.f); *m.f = nullptr;
+        char path[96]; snprintf(path, sizeof(path), "%s%s", prefix, m.suffix);
+        FILE* o = fopen(path, "wb");
+        if (o && n > 0) fwrite(m.buf, 1, (size_t)n, o);
+        if (o) fclose(o);
+        if (m.full) ESP_LOGW(TAG, "%s: PSRAM buffer full, tail lost", m.suffix);
+        heap_caps_free(m.buf); m.buf = nullptr;
+      }
+      deferred = false;
+    }
     if (fdat) { fclose(fdat); fdat = nullptr; }
     if (ffr)  { fclose(ffr);  ffr = nullptr; }
     if (fimu) { fclose(fimu); fimu = nullptr; }
     if (fcmd) { fclose(fcmd); fcmd = nullptr; }
     if (fnav) { fclose(fnav); fnav = nullptr; }
     if (fsys) { fclose(fsys); fsys = nullptr; }
-    write_meta(prefix, iso, dur, fp, nimu);
+    write_meta(prefix, iso, dur, fp, nimu, dropR, dropI, psram_json);
   };
 
   while (true) {
@@ -455,17 +518,41 @@ static void writer_task(void*) {
       strncpy(prefix, g_reqPrefix, sizeof(prefix) - 1);
       strncpy(iso, g_reqIso, sizeof(iso) - 1);
       char path[96];
-      snprintf(path, sizeof(path), "%s.dat", prefix);           fdat = fopen(path, "wb");
-      snprintf(path, sizeof(path), "%s_frames.csv", prefix);    ffr  = fopen(path, "w");
-      snprintf(path, sizeof(path), "%s_imu.csv", prefix);       fimu = fopen(path, "w");
-      snprintf(path, sizeof(path), "%s_cmd.csv", prefix);       fcmd = fopen(path, "w");
-      snprintf(path, sizeof(path), "%s_nav.csv", prefix);       fnav = fopen(path, "w");
-      snprintf(path, sizeof(path), "%s_sys.csv", prefix);       fsys = fopen(path, "w");
+      deferred = false;
+      if (nav_cfg_log_mode() == 1) {          // PSRAM に確保できたら後で書く方式にする
+        bool ok = true;
+        size_t free_kb = heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024, fixed = 0;
+        for (auto& m : mem) fixed += m.fixed_kb;
+        size_t rest = free_kb > fixed + PSRAM_MARGIN_KB + 1024 ? free_kb - fixed - PSRAM_MARGIN_KB : 1024;
+        for (auto& m : mem) {   // 大きいものから順に確保（mem[] はその順）
+          size_t kb = m.share > 0 ? ((size_t)(rest * m.share) & ~(size_t)3) : m.fixed_kb;
+          m.cap = kb * 1024; m.full = false;
+          m.buf = (char*)heap_caps_malloc(m.cap, MALLOC_CAP_SPIRAM);
+          *m.f = m.buf ? fmemopen(m.buf, m.cap, "wb") : nullptr;
+          if (!*m.f) ok = false;
+          ESP_LOGI(TAG, "PSRAM %s %u kB %s", m.suffix, (unsigned)kb, *m.f ? "ok" : "FAILED");
+        }
+        if (ok) deferred = true;
+        else {
+          for (auto& m : mem) { if (*m.f) fclose(*m.f); *m.f = nullptr; heap_caps_free(m.buf); m.buf = nullptr; }
+          ESP_LOGW(TAG, "PSRAM buffers not available, writing directly");
+        }
+      }
+      if (!deferred) {
+        snprintf(path, sizeof(path), "%s.dat", prefix);           fdat = fopen(path, "wb");
+        snprintf(path, sizeof(path), "%s_frames.csv", prefix);    ffr  = fopen(path, "w");
+        snprintf(path, sizeof(path), "%s_imu.csv", prefix);       fimu = fopen(path, "w");
+        snprintf(path, sizeof(path), "%s_cmd.csv", prefix);       fcmd = fopen(path, "w");
+        snprintf(path, sizeof(path), "%s_nav.csv", prefix);       fnav = fopen(path, "w");
+        snprintf(path, sizeof(path), "%s_sys.csv", prefix);       fsys = fopen(path, "w");
+      }
       if (fdat && ffr && fimu && fcmd) {
         static char b1[16384], b2[4096], b3[16384];
-        setvbuf(fdat, b1, _IOFBF, sizeof(b1));
-        setvbuf(ffr,  b2, _IOFBF, sizeof(b2));
-        setvbuf(fimu, b3, _IOFBF, sizeof(b3));
+        if (!deferred) {
+          setvbuf(fdat, b1, _IOFBF, sizeof(b1));
+          setvbuf(ffr,  b2, _IOFBF, sizeof(b2));
+          setvbuf(fimu, b3, _IOFBF, sizeof(b3));
+        }
         fprintf(ffr, "t_host,frame,n_bytes\n");
         fprintf(fimu, "t_host,t_dev_us,gx,gy,gz,ax,ay,az\n");
         fprintf(fcmd, "t_host,vx,vy,wz,src\n");
@@ -562,7 +649,7 @@ static void writer_task(void*) {
 
     int64_t now = esp_timer_get_time();
     // ---- 2 秒ごとにカードへ確定させる（電源が落ちても直前までは残る）
-    if (g_recording && now - lastSync > 2000000) {
+    if (g_recording && !deferred && now - lastSync > 2000000) {
       fflush(fdat); fflush(ffr); fflush(fimu); fflush(fcmd);
       fsync(fileno(fdat)); fsync(fileno(ffr)); fsync(fileno(fimu)); fsync(fileno(fcmd));
       if (fnav) { fflush(fnav); fsync(fileno(fnav)); }
@@ -633,7 +720,19 @@ static void writer_task(void*) {
         // 7: 記録
         if (g_recording) {
           M5.Display.setTextColor(TFT_RED, TFT_BLACK);
-          status(7, "REC %5.0fs %s", (now - t0) / 1e6, prefix + strlen(MOUNT) + 4);
+          if (deferred) {
+            const char *worst, *fulln;
+            double p = mem_fill(&worst, &fulln), el = (now - t0) / 1e6;
+            if (fulln) {   // いっぱいになったら黄色で知らせる（それ以降のそのファイルは残らない）
+              M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
+              status(7, "REC %4.0fs PSRAM FULL %s", el, fulln + (fulln[0] == '_' ? 1 : 0));
+            } else {
+              double left = p > 0.02 ? el * (1 - p) / p : 0;   // 今のペースで埋まるまでの秒数
+              status(7, "REC(PSRAM) %4.0fs %3.0f%% left%4.0fs", el, 100 * p, left);
+            }
+          } else {
+            status(7, "REC %5.0fs %s", (now - t0) / 1e6, prefix + strlen(MOUNT) + 4);
+          }
           M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
         } else {
           // 記録していないときは RTC の日時を出す（合っているか確かめられるように）
@@ -936,7 +1035,7 @@ static void app_task(void*) {
   M5.begin(mcfg);
   // CoreS3 の取り付け向き：画面を上（天井）に向け、カメラ側を S1 の後ろに向けている（2026-12-17〜）。
   // 後ろから見て文字が正立するよう表示を 180° 回す（タッチ座標も一緒に回る）。
-  // カメラを前に向けて付けるときは 0 に戻す。ヨー（画面に垂直なジャイロ Z）の符号はどちらでも同じ。
+  // カメラを前に向けて付けるときは 2 にする。ヨー（画面に垂直なジャイロ Z）の符号はどちらでも同じ。
   M5.Display.setRotation(SCREEN_ROTATION);
   M5.Display.setTextSize(2);
   M5.Display.setTextWrap(false);   // 長い行がボタンの上に回り込まないように
@@ -987,7 +1086,8 @@ static void app_task(void*) {
   // ---- ここから画面は書き込みタスクだけが触る。ボタンはすぐ使える
   M5.Display.fillRect(0, 8 + 3 * 23, 320, 240 - (8 + 3 * 23), TFT_BLACK);
   draw_buttons();
-  xTaskCreatePinnedToCore(writer_task, "writer", 8192, nullptr, 4, nullptr, 1);
+  // microSD の書き込みと画面のタスク。既定はコア 0（MCL はコア 1）。nav.cfg の writer_core で変えられる
+  xTaskCreatePinnedToCore(writer_task, "writer", 8192, nullptr, 4, nullptr, nav_cfg_writer_core());
   if (navOk) nav_start_task();
 
   // ---- レーダーは裏で起動する（EVM がなくても S1 は動かせる）
@@ -1010,7 +1110,9 @@ static void app_task(void*) {
     if (t.wasPressed() && t.y > 200) {
       int b = t.x / 80;
       if (b == 0) {                                      // REC
-        if (g_sdOk) {
+        if (nav_cfg_log_mode() == 0) {
+          status(7, "REC off (log_mode = 0)");
+        } else if (g_sdOk) {
           if (!g_recording) { make_prefix(); g_req = 1; }
           else              { g_req = 2; }
         }
@@ -1025,7 +1127,7 @@ static void app_task(void*) {
         } else if (g_testStep >= 0) {
           nav_note("GO: TEST running, press STOP");
         } else if (nav_go()) {
-          if (g_sdOk && !g_recording) { make_prefix(); g_req = 1; }
+          if (g_sdOk && !g_recording && nav_cfg_log_mode() != 0) { make_prefix(); g_req = 1; }
         }
       } else {                                           // STOP：走行・MCL・記録をすべて止める
         g_testStep = -1;
