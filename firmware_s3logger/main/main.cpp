@@ -11,6 +11,7 @@
 //   <prefix>.dat         レーダーの生バイト列（Visualizer と同一形式）
 //   <prefix>_frames.csv  t_host,frame,n_bytes
 //   <prefix>_imu.csv     t_host,t_dev_us,gx,gy,gz,ax,ay,az
+//   <prefix>_sys.csv     1 秒ごとの CoreS3 の状態（CPU 使用率、MCL の計算時間と遅れ、メモリ、温度など）
 //   <prefix>_meta.json   記録条件と取りこぼし数
 //   frames.csv の t_host : 記録開始からの秒（esp_timer）
 //   imu.csv    の t_host : 読み出し時刻から逆算した各サンプルの時刻（esp_timer、記録開始からの秒）
@@ -22,8 +23,14 @@
 // ファイル名は RTC の日時（s3_YYYYMMDD_hhmmss）。RTC は「このファームをビルドした時刻」で
 // 初回起動時に合わせる（数十秒〜数分ずれる。ファイル名用）
 //
-// 操作
-//   画面下部をタッチ：記録の開始／停止
+// 操作（画面下部の 3 つのボタン）
+//   REC  : 記録の開始／停止
+//   TEST : RoboMaster S1 を S-BUS で試験走行（前進 2 秒 → 停止 → 旋回 2 秒 → 停止）
+//   GO   : 自律走行（MCL の推定で route.csv に沿って走る。nav_task.cpp）。記録も自動で始まる
+//   STOP : S1 を即停止（中立）。自律走行も止まる（MCL の推定は続く）
+//
+// S1 への指令は sbus_drive.cpp。記録中は指令も <prefix>_cmd.csv に残す。
+// EVM がつながっていなくても、S1 の試験走行はできる（レーダーなしで起動する）。
 //
 // EVM のスイッチは PC で使うときと同じ（すべて OFF）にすること。
 
@@ -49,7 +56,12 @@
 #include "sdmmc_cmd.h"
 #include "driver/sdspi_host.h"
 #include "driver/spi_common.h"
+#include "sbus_drive.h"
+#include "nav_task.h"
+#include "sysmon.h"
+#include <ctime>
 
+static constexpr int SCREEN_ROTATION = 2;   // 0 = カメラ前向き（CoreS3 の標準）、2 = カメラ後ろ向き（今の取り付け）
 static const char* TAG = "s3log";
 
 // ===================================================================== 設定
@@ -64,6 +76,20 @@ static constexpr int SD_SCLK = 36;
 static constexpr int SD_MOSI = 37;
 static constexpr int SD_MISO = 35;
 static const char* MOUNT = "/sdcard";
+
+// S-BUS（RoboMaster S1）: Port C の TX = G17。信号が通らないときは SBUS_INVERT を false にして試す
+static constexpr int  SBUS_TX_PIN = 17;
+static constexpr bool SBUS_INVERT = true;
+
+// TEST ボタンの試験走行（スティック量 [%]、時間 [ms]）
+struct TestStep { float vx, vy, wz; uint32_t ms; };
+static const TestStep TEST_SEQ[] = {
+  {0, 0, 0, 1000},     // 中立
+  {20, 0, 0, 2000},    // 前進
+  {0, 0, 0, 2000},     // 停止
+  {0, 0, 20, 2000},    // 旋回
+  {0, 0, 0, 1000},     // 停止
+};
 
 // 送る cfg（imu1/cfg/corridor.cfg、廊下実験用、2026/08/21 Run1 と同一）
 static const char* CFG_NAME = "corridor.cfg";
@@ -110,10 +136,17 @@ static int g_magicPos = 0;
 // 取りこぼし（リングバッファ満杯）
 static std::atomic<uint32_t> g_dropRadar{0}, g_dropImu{0};
 static std::atomic<uint32_t> g_imuSkipped{0};   // BMI270 FIFO が溢れて捨てたフレーム数
+static bool g_rtcValid = false;   // RTC の日時を信用してよいか（電源が切れて止まっていたら false）
+static time_t  g_rtcBase = 0;      // 起動時に読んだ RTC の日時（画面表示用。I2C を IMU と取り合わないよう 1 回だけ読む）
+static int64_t g_rtcBaseUs = 0;
 
 // USB 受信 → 書き込みタスク
 static RingbufHandle_t g_rbRadar = nullptr;   // 要素 = RadarHdr + データ
 static RingbufHandle_t g_rbImu   = nullptr;   // 要素 = ImuSample
+static RingbufHandle_t g_rbCmd   = nullptr;   // 要素 = CmdLog（S1 への指令）
+struct CmdLog { int64_t t_us; DriveCmd c; };
+static std::atomic<bool> g_radarOk{false};
+static std::atomic<int> g_testStep{-1};       // 試験走行の段階（-1 = 走っていない）
 struct RadarHdr { int64_t t_us; uint32_t len; };
 struct ImuSample { int64_t t_us; int64_t t_dev_us; float g[3]; float a[3]; };
 
@@ -141,6 +174,22 @@ static void status(int line, const char* fmt, ...) {
   M5.Display.fillRect(0, 8 + line * 23, 320, 23, TFT_BLACK);
   M5.Display.setCursor(6, 8 + line * 23);
   M5.Display.print(buf);
+}
+
+// レーダーの起動は別タスクで行うので、その状況は文字列に入れておき、書き込みタスクが画面に出す
+static portMUX_TYPE g_msgMux = portMUX_INITIALIZER_UNLOCKED;
+static char g_radarMsg[40] = "radar: starting";
+static void radar_msg(const char* fmt, ...) {
+  char buf[40];
+  va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
+  portENTER_CRITICAL(&g_msgMux);
+  memcpy(g_radarMsg, buf, sizeof(buf));
+  portEXIT_CRITICAL(&g_msgMux);
+}
+static void radar_msg_copy(char* out) {
+  portENTER_CRITICAL(&g_msgMux);
+  memcpy(out, g_radarMsg, sizeof(g_radarMsg));
+  portEXIT_CRITICAL(&g_msgMux);
 }
 
 // ===================================================================== USB 受信
@@ -181,7 +230,7 @@ static bool rx_cb(const uint8_t* data, size_t len, void* arg) {
   if (cfg < 0 || iface == cfg) { parse_cfg(data, len); return true; }
 
   count_frames(data, len);
-  if (g_recording) {
+  {  // 記録していなくても自律走行の MCL が使うので、常に書き込みタスクへ渡す
     void* p = nullptr;
     if (xRingbufferSendAcquire(g_rbRadar, &p, sizeof(RadarHdr) + len, 0) == pdTRUE) {
       RadarHdr h{t, (uint32_t)len};
@@ -219,7 +268,7 @@ static void set_baud(cdc_acm_dev_hdl_t h, uint32_t baud) {
 
 static cdc_acm_dev_hdl_t open_port(uint8_t iface, uint32_t baud) {
   cdc_acm_host_device_config_t cfg = {};
-  cfg.connection_timeout_ms = 10000;
+  cfg.connection_timeout_ms = 5000;
   cfg.out_buffer_size = 256;
   cfg.in_buffer_size = 512;
   cfg.event_cb = event_cb;
@@ -227,7 +276,7 @@ static cdc_acm_dev_hdl_t open_port(uint8_t iface, uint32_t baud) {
   cfg.user_arg = (void*)(intptr_t)iface;
   cdc_acm_dev_hdl_t h = nullptr;
   esp_err_t err = cp210x_vcp_open(CP2105_PID, iface, &cfg, &h);
-  if (err != ESP_OK) { status(6, "open if%d err %s", iface, esp_err_to_name(err)); return nullptr; }
+  if (err != ESP_OK) { radar_msg("open if%d: %s", iface, esp_err_to_name(err)); return nullptr; }
   set_baud(h, baud);
   cdc_acm_host_set_control_line_state(h, true, true);  // PC の pyserial と同じ
   return h;
@@ -247,10 +296,10 @@ static bool send_cfg(cdc_acm_dev_hdl_t h) {
       cdc_acm_host_data_tx_blocking(h, (const uint8_t*)line, l, 1000);
       bool ok = xSemaphoreTake(g_cfgAck, pdMS_TO_TICKS(1500)) == pdTRUE;
       n++;
-      status(4, "cfg %d %s", n, ok ? "ok" : "timeout");
+      radar_msg("cfg %d %s", n, ok ? "ok" : "timeout");
       if (g_cfgError) {
         snprintf(g_cfgStatus, sizeof(g_cfgStatus), "cfg ERROR line %d", n);
-        status(5, "%.26s", g_lastReply);
+        radar_msg("cfg ERR: %.26s", g_lastReply);
         return false;
       }
     }
@@ -370,6 +419,7 @@ static void write_meta(const char* prefix, const char* iso, double dur, const Fr
   fprintf(f, "  \"radar_frames\": %lu,\n", (unsigned long)fp.frames);
   fprintf(f, "  \"radar_bytes\": %llu,\n", (unsigned long long)fp.dat_bytes);
   fprintf(f, "  \"imu_samples\": %lu,\n", (unsigned long)nimu);
+  fprintf(f, "  \"sbus\": \"GPIO%d invert=%d\",\n", SBUS_TX_PIN, (int)SBUS_INVERT);
   fprintf(f, "  \"drop_radar_chunks\": %lu,\n", (unsigned long)g_dropRadar.load());
   fprintf(f, "  \"drop_imu_samples\": %lu\n}\n", (unsigned long)g_dropImu.load());
   fclose(f);
@@ -377,7 +427,10 @@ static void write_meta(const char* prefix, const char* iso, double dur, const Fr
 
 static void writer_task(void*) {
   FrameParser fp;
-  FILE *fdat = nullptr, *ffr = nullptr, *fimu = nullptr;
+  FILE *fdat = nullptr, *ffr = nullptr, *fimu = nullptr, *fcmd = nullptr, *fnav = nullptr;
+  FILE* fsys = nullptr;
+  float sd_sync_max = 0; size_t ring_free_min = SIZE_MAX;
+  uint32_t lastSb = 0;
   char prefix[64] = "", iso[32] = "";
   int64_t t0 = 0;
   uint32_t nimu = 0;
@@ -389,6 +442,9 @@ static void writer_task(void*) {
     if (fdat) { fclose(fdat); fdat = nullptr; }
     if (ffr)  { fclose(ffr);  ffr = nullptr; }
     if (fimu) { fclose(fimu); fimu = nullptr; }
+    if (fcmd) { fclose(fcmd); fcmd = nullptr; }
+    if (fnav) { fclose(fnav); fnav = nullptr; }
+    if (fsys) { fclose(fsys); fsys = nullptr; }
     write_meta(prefix, iso, dur, fp, nimu);
   };
 
@@ -402,22 +458,38 @@ static void writer_task(void*) {
       snprintf(path, sizeof(path), "%s.dat", prefix);           fdat = fopen(path, "wb");
       snprintf(path, sizeof(path), "%s_frames.csv", prefix);    ffr  = fopen(path, "w");
       snprintf(path, sizeof(path), "%s_imu.csv", prefix);       fimu = fopen(path, "w");
-      if (fdat && ffr && fimu) {
+      snprintf(path, sizeof(path), "%s_cmd.csv", prefix);       fcmd = fopen(path, "w");
+      snprintf(path, sizeof(path), "%s_nav.csv", prefix);       fnav = fopen(path, "w");
+      snprintf(path, sizeof(path), "%s_sys.csv", prefix);       fsys = fopen(path, "w");
+      if (fdat && ffr && fimu && fcmd) {
         static char b1[16384], b2[4096], b3[16384];
         setvbuf(fdat, b1, _IOFBF, sizeof(b1));
         setvbuf(ffr,  b2, _IOFBF, sizeof(b2));
         setvbuf(fimu, b3, _IOFBF, sizeof(b3));
         fprintf(ffr, "t_host,frame,n_bytes\n");
         fprintf(fimu, "t_host,t_dev_us,gx,gy,gz,ax,ay,az\n");
+        fprintf(fcmd, "t_host,vx,vy,wz,src\n");
+        if (fsys) fprintf(fsys, "t_host,nav_state,cpu0,cpu1,t_nav,t_writer,t_app,t_sbus,t_usb,t_other,"
+                                "mcl_steps,mcl_ms_mean,mcl_ms_max,lat_ms_mean,lat_ms_max,ctrl_dt_max_ms,navq_max,nav_drop,"
+                                "radar_fps,imu_hz,sbus_hz,ring_free_min_kb,drop_radar,drop_imu,sd_sync_max_ms,"
+                                "heap_int_kb,heap_int_min_kb,psram_kb,nav_stack_min,temp_c\n");
+        if (fnav) fprintf(fnav, "t_host,state,x,y,yaw_rad,spread_m,ess,v_dop,v_ok,dyaw_rad,dist_m,npts,s_m,alpha_deg,cross_m,cmd_vx,cmd_wz,ms\n");
         fp.reset(); nimu = 0;
         g_dropRadar = 0; g_dropImu = 0; g_imuSkipped = 0;   // 起動直後（cfg 送信中）の溢れは数えない
         t0 = esp_timer_get_time();
+        {  // 記録開始時点の指令を 1 行目に残す
+          DriveCmd c = drive_get();
+          fprintf(fcmd, "%.6f,%.1f,%.1f,%.1f,%ld\n", 0.0, c.vx, c.vy, c.wz, (long)c.src);
+        }
         g_recording = true;
       } else {
         if (fdat) fclose(fdat);
         if (ffr) fclose(ffr);
         if (fimu) fclose(fimu);
-        fdat = ffr = fimu = nullptr;
+        if (fcmd) fclose(fcmd);
+        if (fnav) fclose(fnav);
+        if (fsys) fclose(fsys);
+        fdat = ffr = fimu = fcmd = fnav = fsys = nullptr;
         status(7, "file open FAILED");
       }
     } else if (req == 2 && g_recording) {
@@ -439,6 +511,12 @@ static void writer_task(void*) {
         }
         vRingbufferReturnItem(g_rbImu, it);
       }
+      while ((it = xRingbufferReceive(g_rbCmd, &sz, 0))) {
+        auto* m = (CmdLog*)it;
+        if (m->t_us >= t0)
+          fprintf(fcmd, "%.6f,%.1f,%.1f,%.1f,%ld\n", (m->t_us - t0) / 1e6, m->c.vx, m->c.vy, m->c.wz, (long)m->c.src);
+        vRingbufferReturnItem(g_rbCmd, it);
+      }
       close_all();
     }
 
@@ -447,10 +525,12 @@ static void writer_task(void*) {
     int n = 0;
     while (n++ < 32 && (it = xRingbufferReceive(g_rbRadar, &sz, pdMS_TO_TICKS(n == 1 ? 5 : 0)))) {
       auto* h = (RadarHdr*)it;
+      nav_on_radar_bytes((uint8_t*)it + sizeof(RadarHdr), h->len, h->t_us);
       if (g_recording && fdat && h->t_us >= t0)
         fp.feed((uint8_t*)it + sizeof(RadarHdr), h->len, (h->t_us - t0) / 1e6, fdat, ffr);
       vRingbufferReturnItem(g_rbRadar, it);
     }
+    { size_t fr = xRingbufferGetCurFreeSize(g_rbRadar); if (fr < ring_free_min) ring_free_min = fr; }
     // ---- IMU
     while ((it = xRingbufferReceive(g_rbImu, &sz, 0))) {
       auto* s = (ImuSample*)it;
@@ -462,11 +542,33 @@ static void writer_task(void*) {
       vRingbufferReturnItem(g_rbImu, it);
     }
 
+    // ---- S1 への指令
+    while ((it = xRingbufferReceive(g_rbCmd, &sz, 0))) {
+      auto* m = (CmdLog*)it;
+      if (g_recording && fcmd && m->t_us >= t0)
+        fprintf(fcmd, "%.6f,%.1f,%.1f,%.1f,%ld\n", (m->t_us - t0) / 1e6, m->c.vx, m->c.vy, m->c.wz, (long)m->c.src);
+      vRingbufferReturnItem(g_rbCmd, it);
+    }
+
+    // ---- 自律走行の記録（MCL の更新ごとに 1 行）
+    NavLog nl;
+    while (nav_pop_log(&nl)) {
+      if (g_recording && fnav && nl.t_us >= t0)
+        fprintf(fnav, "%.6f,%ld,%.4f,%.4f,%.5f,%.4f,%.0f,%.3f,%ld,%.5f,%.4f,%ld,%.3f,%.1f,%.3f,%.1f,%.1f,%.1f\n",
+                (nl.t_us - t0) / 1e6, (long)nl.state, nl.x, nl.y, nl.yaw, nl.spread, nl.ess, nl.v_dop,
+                (long)nl.v_ok, nl.dyaw, nl.dist, (long)nl.npts, nl.s, nl.alpha_deg, nl.cross,
+                nl.cmd_vx, nl.cmd_wz, nl.ms);
+    }
+
     int64_t now = esp_timer_get_time();
     // ---- 2 秒ごとにカードへ確定させる（電源が落ちても直前までは残る）
     if (g_recording && now - lastSync > 2000000) {
-      fflush(fdat); fflush(ffr); fflush(fimu);
-      fsync(fileno(fdat)); fsync(fileno(ffr)); fsync(fileno(fimu));
+      fflush(fdat); fflush(ffr); fflush(fimu); fflush(fcmd);
+      fsync(fileno(fdat)); fsync(fileno(ffr)); fsync(fileno(fimu)); fsync(fileno(fcmd));
+      if (fnav) { fflush(fnav); fsync(fileno(fnav)); }
+      if (fsys) { fflush(fsys); fsync(fileno(fsys)); }
+      float sm = (esp_timer_get_time() - now) / 1000.0f;   // カードへの書き込みで何 ms 止まったか
+      if (sm > sd_sync_max) sd_sync_max = sm;
       lastSync = now;
     }
     // ---- 画面（SPI バスを SD と共有するので、このタスクだけが描く）
@@ -474,19 +576,83 @@ static void writer_task(void*) {
       double dt = (now - lastDisp) / 1e6;
       uint32_t b = g_rxBytes, f = g_rxFrames, ni = g_imuN;
       if (lastDisp > 0) {
-        status(4, "radar %4.1f fps %5.1f kB/s", (f - lastF) / dt, (b - lastB) / dt / 1024.0);
-        status(5, "imu   %5.1f Hz", (ni - lastI) / dt);
+        static const char* SN[] = {"off", "idle", "CALIB", "SETTLE", "RUN", "HOLD"};
+        NavStatus ns; nav_status(&ns);
+        // 0: CoreS3 の状態（CPU 使用率 コア0/コア1、MCL の遅れ、内部 RAM の空き、温度）
+        SysSnap ss; sysmon_sample(&ss);
+        NavPerf np; nav_perf_take(&np);
+        uint32_t sb = sbus_frames_sent();
+        float lat_mean = np.steps ? np.lat_sum / np.steps : 0, ms_mean = np.steps ? np.ms_sum / np.steps : 0;
+        if (ss.have_cpu)
+          status(0, "cpu%3.0f/%3.0f%% lat%4.0fms %3lukB %2.0fC", ss.cpu[0], ss.cpu[1], np.lat_max,
+                 (unsigned long)(ss.heap_int / 1024), isnan(ss.temp_c) ? 0.0f : ss.temp_c);
+        else
+          status(0, "lat%4.0fms ram%3lukB %2.0fC", np.lat_max, (unsigned long)(ss.heap_int / 1024),
+                 isnan(ss.temp_c) ? 0.0f : ss.temp_c);
+        if (g_recording && fsys)
+          fprintf(fsys, "%.3f,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%lu,%.1f,%.1f,%.1f,%.1f,%.1f,%lu,%lu,"
+                        "%.1f,%.1f,%.1f,%.1f,%lu,%lu,%.1f,%.1f,%.1f,%.0f,%lu,%.1f\n",
+                  (now - t0) / 1e6, ns.state, ss.cpu[0], ss.cpu[1],
+                  ss.task[SYS_T_NAV], ss.task[SYS_T_WRITER], ss.task[SYS_T_APP], ss.task[SYS_T_SBUS],
+                  ss.task[SYS_T_USB], ss.task[SYS_T_OTHER],
+                  (unsigned long)np.steps, ms_mean, np.ms_max, lat_mean, np.lat_max, np.ctrl_dt_max,
+                  (unsigned long)np.q_max, (unsigned long)np.drop,
+                  (f - lastF) / dt, (ni - lastI) / dt, (sb - lastSb) / dt,
+                  ring_free_min == SIZE_MAX ? 0.0 : ring_free_min / 1024.0,
+                  (unsigned long)g_dropRadar.load(), (unsigned long)g_dropImu.load(), sd_sync_max,
+                  ss.heap_int / 1024.0, ss.heap_int_min / 1024.0, ss.heap_psram / 1024.0,
+                  (unsigned long)np.stack_min, isnan(ss.temp_c) ? -99.0f : ss.temp_c);
+        sd_sync_max = 0; ring_free_min = SIZE_MAX; lastSb = sb;
+        bool navOn = ns.state != NAV_OFF;
+        // 2: 自律走行の状態
+        if (navOn) {
+          M5.Display.setTextColor(ns.state == NAV_RUN ? TFT_GREEN : (ns.state == NAV_HOLD ? TFT_ORANGE : TFT_WHITE), TFT_BLACK);
+          status(2, "NAV %-6s %s", SN[ns.state], ns.msg);
+          M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+        }
+        // 3: レーダー
+        if (g_radarOk) status(3, "radar %4.1ffps %4.1fkB/s d%lu", (f - lastF) / dt, (b - lastB) / dt / 1024.0,
+                              (unsigned long)ns.drop_frames);
+        else { char rm[40]; radar_msg_copy(rm); status(3, "%s", rm); }
+        // 4: IMU（ヨー角は左回りで増えれば gyro_sign が正しい）
+        status(4, "imu %3.0fHz yaw %+6.1f dr%lu/%lu", (ni - lastI) / dt, ns.yaw_imu_deg,
+               (unsigned long)g_dropRadar.load(), (unsigned long)g_dropImu.load());
+        // 5, 6: MCL の推定と経路
+        if (navOn && ns.state >= NAV_SETTLE) {
+          status(5, "%+5.2f %+5.2f %+4.0f sp%2.0fcm", ns.x, ns.y, ns.yaw_deg, ns.spread * 100);
+          status(6, "s%4.1f/%4.1f a%+3.0f v%+.2f %3.0fms", ns.s, ns.len, ns.alpha_deg,
+                 isnan(ns.v_dop) ? 0.0f : ns.v_dop, ns.ms_step);
+        } else if (navOn) {
+          status(5, "GO: start autonomous run");
+          status(6, "");
+        } else {
+          char rm[40]; radar_msg_copy(rm);
+          status(5, "%s", rm);
+          status(6, "");
+        }
+        // 7: 記録
         if (g_recording) {
           M5.Display.setTextColor(TFT_RED, TFT_BLACK);
-          status(6, "REC %6.1f s  %lu fr", (now - t0) / 1e6, (unsigned long)fp.frames);
+          status(7, "REC %5.0fs %s", (now - t0) / 1e6, prefix + strlen(MOUNT) + 4);
           M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-          status(7, "%s", prefix + strlen(MOUNT) + 1);
         } else {
-          status(6, "STOPPED");
-          status(7, "%s", prefix[0] ? prefix + strlen(MOUNT) + 1 : "");
+          // 記録していないときは RTC の日時を出す（合っているか確かめられるように）
+          if (g_rtcValid) {
+            time_t tn = g_rtcBase + (time_t)((esp_timer_get_time() - g_rtcBaseUs) / 1000000);
+            struct tm tt; gmtime_r(&tn, &tt);
+            status(7, "rec off  clock %02d/%02d %02d:%02d:%02d", tt.tm_mon + 1, tt.tm_mday,
+                   tt.tm_hour, tt.tm_min, tt.tm_sec);
+          } else {
+            status(7, "rec off  clock NOT SET (files numbered)");
+          }
         }
-        status(8, "drop radar=%lu imu=%lu", (unsigned long)g_dropRadar.load(),
-               (unsigned long)g_dropImu.load());
+        // 8: S1 への指令
+        DriveCmd c = drive_get();
+        int ts = g_testStep;
+        const char* src = ts >= 0 ? "TEST" : (c.src == DRV_EXT ? "NAV" : (c.src == DRV_STOP ? "STOP" : "idle"));
+        if (ts >= 0 || c.src == DRV_EXT) M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
+        status(8, "S1 %-4s %+.0f/%+.0f/%+.0f %s #%lu", src, c.vx, c.vy, c.wz, sbus_get_mode() > 0 ? "GIM" : "FREE", (unsigned long)sbus_frames_sent());
+        M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
       }
       lastB = b; lastF = f; lastI = ni; lastDisp = now;
     }
@@ -531,6 +697,7 @@ static void push_imu(int64_t t_us, const int16_t* g, const float* a) {
   s.t_dev_us = g_imuIdx * IMU_PERIOD_US;
   for (int i = 0; i < 3; i++) { s.g[i] = g[i] * GRES; s.a[i] = a[i]; }
   g_imuN++;
+  nav_on_gyro(t_us, s.g[2]);   // ジャイロ Z（画面に垂直な軸）= ヨーレート
   if (g_recording && xRingbufferSend(g_rbImu, &s, sizeof(s), 0) != pdTRUE) g_dropImu++;
 }
 
@@ -594,6 +761,14 @@ static void read_imu_fifo() {
 }
 
 // ===================================================================== RTC
+static void rtc_snapshot() {
+  auto d = M5.Rtc.getDateTime();
+  struct tm t{};
+  t.tm_year = d.date.year - 1900; t.tm_mon = d.date.month - 1; t.tm_mday = d.date.date;
+  t.tm_hour = d.time.hours; t.tm_min = d.time.minutes; t.tm_sec = d.time.seconds;
+  g_rtcBase = mktime(&t);            // TZ は未設定（UTC 扱い）なので、表示でも gmtime で戻せばそのまま
+  g_rtcBaseUs = esp_timer_get_time();
+}
 #include "nvs_flash.h"
 #include "nvs.h"
 static void nvs_init() {
@@ -619,7 +794,14 @@ static void set_rtc_from_build_time() {
     h = 0;
   }
   auto now = M5.Rtc.getDateTime();
-  if (sameBuild && now.date.year >= 2025) { if (h) nvs_close(h); return; }
+  bool lost = M5.Rtc.getVoltLow();   // 電源が途切れて RTC が止まった印（日時を合わせ直すと消える）
+  if (sameBuild) {
+    // 前に合わせたのと同じビルド。途中で電源が切れていなければそのまま使える
+    g_rtcValid = !lost && now.date.year >= 2025;
+    if (h) nvs_close(h);
+    rtc_snapshot();
+    return;   // 切れていたら、古いビルド時刻に戻すと間違った日時になるので合わせない
+  }
 
   static const char* mon = "JanFebMarAprMayJunJulAugSepOctNovDec";
   char m[4] = {__DATE__[0], __DATE__[1], __DATE__[2], 0};
@@ -635,13 +817,15 @@ static void set_rtc_from_build_time() {
   dt.date.year = year; dt.date.month = month; dt.date.date = day; dt.date.weekDay = wd;
   dt.time.hours = hh; dt.time.minutes = mm; dt.time.seconds = ss;
   M5.Rtc.setDateTime(dt);
+  g_rtcValid = true;   // ビルドしてから書き込むまでの数分だけ遅れている
+  rtc_snapshot();
   if (h) { nvs_set_str(h, "rtc_build", stamp); nvs_commit(h); nvs_close(h); }
 }
 
 // ===================================================================== 記録ファイル名
 static void make_prefix() {
   auto dt = M5.Rtc.getDateTime();
-  if (M5.Rtc.isEnabled() && dt.date.year >= 2025) {
+  if (M5.Rtc.isEnabled() && g_rtcValid) {
     snprintf(g_reqPrefix, sizeof(g_reqPrefix), "%s/s3_%04d%02d%02d_%02d%02d%02d", MOUNT,
              dt.date.year, dt.date.month, dt.date.date, dt.time.hours, dt.time.minutes, dt.time.seconds);
     snprintf(g_reqIso, sizeof(g_reqIso), "%04d-%02d-%02dT%02d:%02d:%02d", dt.date.year,
@@ -656,10 +840,85 @@ static void make_prefix() {
     struct stat st;
     if (stat(p, &st) != 0) break;
   }
-  snprintf(g_reqIso, sizeof(g_reqIso), "unknown (RTC not set)");
+  snprintf(g_reqIso, sizeof(g_reqIso), "unknown (RTC lost power)");
 }
 
 // ===================================================================== main
+// ===================================================================== S1 指令の記録
+static void log_cmd_cb(int64_t t_us, const DriveCmd& c) {
+  if (!g_rbCmd) return;
+  CmdLog m{t_us, c};
+  xRingbufferSend(g_rbCmd, &m, sizeof(m), 0);   // 満杯なら捨てる（指令そのものには影響しない）
+}
+
+// ===================================================================== 画面下部のボタン
+static void draw_buttons() {
+  const char* lab[4] = {"REC", "TEST", "GO", "STOP"};
+  uint16_t col[4] = {(uint16_t)(g_sdOk ? TFT_GREEN : TFT_DARKGREY), TFT_YELLOW, TFT_CYAN, TFT_RED};
+  for (int i = 0; i < 4; i++) {
+    int x = i * 80;
+    M5.Display.drawRect(x + 2, 216, 76, 24, col[i]);
+    M5.Display.setTextColor(col[i], TFT_BLACK);
+    M5.Display.setCursor(x + 40 - (int)strlen(lab[i]) * 6, 220);
+    M5.Display.print(lab[i]);
+  }
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+}
+
+// ===================================================================== レーダーの起動
+// EVM へ給電し、USB ホストで CP2105 を開いて cfg を送る。失敗しても false を返すだけ
+static bool start_radar() {
+  // 電池がなく、Port A（Grove）にも 5V が来ていないなら、いま USB-C（PC）から給電されている。
+  // ここで USB-C を EVM 用（5V 出力）に切り替えると自分の電源が消えて再起動を繰り返すので、
+  // レーダーは起動しない（画面とボタン、S-BUS はそのまま使える。COM5 も消えない）。
+  float bus = M5.Power.Axp2101.getTSVoltage();   // Grove 側の 5V を分圧して測っている（約 2V 超 = 給電あり）
+  bool bat = M5.Power.Axp2101.getBatState();
+  if (!bat && bus < 2.0f) {
+    radar_msg("radar OFF: no 5V on Port A");
+    return false;
+  }
+  bool pw = M5.Power.setUsbOutput(true);
+  if (!pw) radar_msg("USB 5V out FAILED");
+
+  usb_host_config_t host_cfg = {};
+  host_cfg.skip_phy_setup = false;
+  host_cfg.intr_flags = ESP_INTR_FLAG_LEVEL1;
+  ESP_ERROR_CHECK(usb_host_install(&host_cfg));
+  xTaskCreate(usb_lib_task, "usb_lib", 4096, nullptr, 10, nullptr);
+  ESP_ERROR_CHECK(cdc_acm_host_install(nullptr));
+
+  radar_msg("radar: waiting for EVM");
+  vTaskDelay(pdMS_TO_TICKS(BOOT_WAIT_MS));
+
+  // CP2105 の 2 つの口のどちらが CFG かを判定（"version" に返事した方）
+  cdc_acm_dev_hdl_t h[2] = {open_port(0, BAUD_CFG), open_port(1, BAUD_CFG)};
+  if (!h[0] || !h[1]) { radar_msg("radar: EVM not found"); return false; }
+  for (int attempt = 0; attempt < 5 && g_cfgIface < 0; attempt++) {
+    for (int i = 0; i < 2 && g_cfgIface < 0; i++) {
+      uint32_t before = g_rxPort[i];
+      cdc_acm_host_data_tx_blocking(h[i], (const uint8_t*)"\nversion\n", 9, 1000);
+      vTaskDelay(pdMS_TO_TICKS(500));
+      if (g_rxPort[i] != before) g_cfgIface = i;
+    }
+  }
+  if (g_cfgIface < 0) {
+    radar_msg("radar: no reply (switches OFF?)");
+    return false;
+  }
+  int ci = g_cfgIface, di = 1 - ci;
+  radar_msg("radar: CFG=if%d DATA=if%d", ci, di);
+  vTaskDelay(pdMS_TO_TICKS(300));
+  set_baud(h[di], BAUD_DATA);
+  bool ok = send_cfg(h[ci]);
+  radar_msg("radar: %s", g_cfgStatus);
+  return ok;
+}
+
+static void radar_task(void*) {
+  g_radarOk = start_radar();
+  vTaskDelete(nullptr);
+}
+
 // app_main のスタック（既定 3.5 kB）では足りない可能性があるので、大きめのタスクで動かす
 static void app_task(void*);
 extern "C" void app_main(void) {
@@ -669,18 +928,35 @@ extern "C" void app_main(void) {
 static void app_task(void*) {
   auto mcfg = M5.config();
   mcfg.internal_imu = true;
+  // Grove ポートの 5V を「入力」にする（Port A などからモバイルバッテリーで給電できるように）。
+  // USB-C は EVM 用に setUsbOutput(true) で別に 5V を出すので影響しない。
+  // Port C は S-BUS の信号だけで 5V は使っていないので、出力を止めても困らない。
+  mcfg.output_power = false;
   ESP_LOGI(TAG, "M5.begin");
   M5.begin(mcfg);
+  // CoreS3 の取り付け向き：画面を上（天井）に向け、カメラ側を S1 の後ろに向けている（2026-12-17〜）。
+  // 後ろから見て文字が正立するよう表示を 180° 回す（タッチ座標も一緒に回る）。
+  // カメラを前に向けて付けるときは 0 に戻す。ヨー（画面に垂直なジャイロ Z）の符号はどちらでも同じ。
+  M5.Display.setRotation(SCREEN_ROTATION);
   M5.Display.setTextSize(2);
+  M5.Display.setTextWrap(false);   // 長い行がボタンの上に回り込まないように
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
   M5.Display.fillScreen(TFT_BLACK);
   status(0, "S3 LOGGER radar+IMU");
+  sysmon_init();
   ESP_LOGI(TAG, "display ok");
 
   // ---- microSD
   uint64_t mb = 0;
   g_sdOk = mount_sd(&mb);
-  status(1, g_sdOk ? "SD ok (%llu MB)" : "SD NOT FOUND", (unsigned long long)mb);
+  {
+    // 電源の様子：BAT = 内蔵電池あり、PortA = Grove から給電、USB-C = USB-C だけから給電
+    bool bat = M5.Power.Axp2101.getBatState();
+    float bus = M5.Power.Axp2101.getTSVoltage();
+    const char* pwr = bat ? "BAT" : (bus >= 2.0f ? "PortA" : "USB-C");
+    if (g_sdOk) status(1, "SD ok %lluMB pwr %s", (unsigned long long)mb, pwr);
+    else        status(1, "SD NOT FOUND pwr %s", pwr);
+  }
 
   // ---- RTC（初回だけビルド時刻に合わせる）と IMU の FIFO 設定
   // どこで止まるかが分かるよう、各段階を画面の最下行に出す
@@ -695,68 +971,83 @@ static void app_task(void*) {
   imuOk = M5.Imu.isEnabled() && setup_imu_fifo();
   status(8, imuOk ? "init: ok" : "init: IMU FIFO FAILED");
 
-  // ---- EVM へ給電して USB ホストを起動
-  bool pw = M5.Power.setUsbOutput(true);
-  status(2, "USB 5V out: %s", pw ? "on" : "FAILED");
+  // ---- 自律走行の準備（microSD の nav.cfg / map.bin / route.csv）。無ければ記録だけのロガーとして動く
+  char navmsg[48] = "nav: no SD";
+  bool navOk = g_sdOk && nav_setup(MOUNT, navmsg, sizeof(navmsg));
+  status(2, "%s", navmsg);
+  ESP_LOGI(TAG, "%s", navmsg);
 
+  // ---- S1 への S-BUS 出力（起動直後から中立を出し続ける）
   g_cfgAck = xSemaphoreCreateBinary();
   g_rbRadar = xRingbufferCreate(96 * 1024, RINGBUF_TYPE_NOSPLIT);
   g_rbImu   = xRingbufferCreate(32 * 1024, RINGBUF_TYPE_NOSPLIT);
+  g_rbCmd   = xRingbufferCreate(4 * 1024, RINGBUF_TYPE_NOSPLIT);
+  sbus_start(SBUS_TX_PIN, SBUS_INVERT, log_cmd_cb);
 
-  usb_host_config_t host_cfg = {};
-  host_cfg.skip_phy_setup = false;
-  host_cfg.intr_flags = ESP_INTR_FLAG_LEVEL1;
-  ESP_ERROR_CHECK(usb_host_install(&host_cfg));
-  xTaskCreate(usb_lib_task, "usb_lib", 4096, nullptr, 10, nullptr);
-  ESP_ERROR_CHECK(cdc_acm_host_install(nullptr));
-
-  status(3, "waiting for EVM...");
-  vTaskDelay(pdMS_TO_TICKS(BOOT_WAIT_MS));
-
-  // ---- CP2105 の 2 つの口のどちらが CFG かを判定（"version" に返事した方）
-  cdc_acm_dev_hdl_t h[2] = {open_port(0, BAUD_CFG), open_port(1, BAUD_CFG)};
-  if (!h[0] || !h[1]) { status(3, "EVM open failed"); while (true) vTaskDelay(1000); }
-  for (int attempt = 0; attempt < 5 && g_cfgIface < 0; attempt++) {
-    for (int i = 0; i < 2 && g_cfgIface < 0; i++) {
-      uint32_t before = g_rxPort[i];
-      cdc_acm_host_data_tx_blocking(h[i], (const uint8_t*)"\nversion\n", 9, 1000);
-      vTaskDelay(pdMS_TO_TICKS(500));
-      if (g_rxPort[i] != before) g_cfgIface = i;
-    }
-  }
-  if (g_cfgIface < 0) {
-    status(3, "no reply from radar");
-    status(4, "check EVM switches (all OFF)");
-    while (true) vTaskDelay(1000);
-  }
-  int ci = g_cfgIface, di = 1 - ci;
-  status(3, "CFG=if%d DATA=if%d", ci, di);
-  vTaskDelay(pdMS_TO_TICKS(300));
-  set_baud(h[di], BAUD_DATA);
-  bool cfgOk = send_cfg(h[ci]);
-  status(3, "%s", g_cfgStatus);
-  if (!cfgOk) { while (true) vTaskDelay(1000); }
-
-  // ---- ここから画面は書き込みタスクだけが触る
-  M5.Display.fillRect(0, 8 + 4 * 23, 320, 240 - (8 + 4 * 23), TFT_BLACK);
-  M5.Display.drawRect(0, 216, 320, 24, g_sdOk ? TFT_GREEN : TFT_DARKGREY);
-  M5.Display.setCursor(60, 220);
-  M5.Display.print(g_sdOk ? "TOUCH: START/STOP" : "NO SD CARD");
+  // ---- ここから画面は書き込みタスクだけが触る。ボタンはすぐ使える
+  M5.Display.fillRect(0, 8 + 3 * 23, 320, 240 - (8 + 3 * 23), TFT_BLACK);
+  draw_buttons();
   xTaskCreatePinnedToCore(writer_task, "writer", 8192, nullptr, 4, nullptr, 1);
+  if (navOk) nav_start_task();
 
-  // ---- IMU とタッチ（I2C を使うものはこのタスクだけで扱う）
+  // ---- レーダーは裏で起動する（EVM がなくても S1 は動かせる）
+  xTaskCreatePinnedToCore(radar_task, "radar_init", 6144, nullptr, 3, nullptr, 0);
+
+  // ---- IMU、タッチ、試験走行（I2C を使うものはこのタスクだけで扱う）
   int64_t lastFifo = 0;
+  int64_t stepEnd = 0;
   while (true) {
     M5.update();
+    int64_t now = esp_timer_get_time();
     // 10 ms ごとに FIFO をまとめて読む（200 Hz なら 1 回あたり約 2 サンプル）
-    if (imuOk && esp_timer_get_time() - lastFifo >= 10000) {
-      lastFifo = esp_timer_get_time();
+    if (imuOk && now - lastFifo >= 10000) {
+      lastFifo = now;
       read_imu_fifo();
     }
+
+    // ---- ボタン（画面下部を 4 分割：REC / TEST / GO / STOP）
     auto t = M5.Touch.getDetail();
-    if (t.wasPressed() && t.y > 180 && g_sdOk) {
-      if (!g_recording) { make_prefix(); g_req = 1; }
-      else              { g_req = 2; }
+    if (t.wasPressed() && t.y > 200) {
+      int b = t.x / 80;
+      if (b == 0) {                                      // REC
+        if (g_sdOk) {
+          if (!g_recording) { make_prefix(); g_req = 1; }
+          else              { g_req = 2; }
+        }
+      } else if (b == 1) {                               // TEST（走行中に押すと中止）
+        if (nav_driving()) { /* 自律走行中は受け付けない */ }
+        else if (g_testStep < 0) { g_testStep = 0; stepEnd = 0; }
+        else                { g_testStep = -1; drive_stop(DRV_STOP); }
+      } else if (b == 2) {                               // GO（自律走行）
+        NavStatus ns0; nav_status(&ns0);
+        if (ns0.state == NAV_OFF) {
+          status(2, "GO: nav not ready (check SD files)");
+        } else if (g_testStep >= 0) {
+          nav_note("GO: TEST running, press STOP");
+        } else if (nav_go()) {
+          if (g_sdOk && !g_recording) { make_prefix(); g_req = 1; }
+        }
+      } else {                                           // STOP：走行・MCL・記録をすべて止める
+        g_testStep = -1;
+        nav_stop();
+        drive_stop(DRV_STOP);
+        if (g_recording) g_req = 2;
+      }
+    }
+
+    // ---- 試験走行を 1 段ずつ進める
+    int ts = g_testStep;
+    if (ts >= 0 && now >= stepEnd) {
+      if (ts >= (int)(sizeof(TEST_SEQ) / sizeof(TEST_SEQ[0]))) {
+        g_testStep = -1;
+        drive_stop(DRV_STOP);
+      } else {
+        const TestStep& st = TEST_SEQ[ts];
+        // 有効時間は段の長さ＋少し。次の段で上書きする。万一ここが止まっても自動で中立に戻る
+        drive_set(st.vx, st.vy, st.wz, st.ms + 200, DRV_TEST);
+        stepEnd = now + (int64_t)st.ms * 1000;
+        g_testStep = ts + 1;
+      }
     }
     vTaskDelay(1);
   }
